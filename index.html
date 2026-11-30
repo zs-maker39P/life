@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Life</title>
 <meta name="description" content="Goals, habits, money and savings in one place.">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex,nofollow">
 <meta name="theme-color" content="#F2F4F0" media="(prefers-color-scheme: light)">
@@ -210,7 +210,7 @@ input[type=checkbox],input[type=radio]{width:auto;min-height:0}
   </form>
 </div>
 
-<input type="file" id="csvFile" accept=".csv,text/csv,text/plain" hidden>
+<input type="file" id="csvFile" accept=".csv,.pdf,.docx,.doc,text/csv,text/plain,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
 <input type="file" id="jsonFile" accept="application/json,.json" hidden>
 <div class="toast" id="toast" hidden role="status"></div>
 <div class="gate" id="gate" hidden></div>
@@ -543,12 +543,12 @@ function rMoney() {
   const tiles = `<div class="tiles"><div class="tile"><span>Income</span><strong class="good-t">${money(st.inc)}</strong></div><div class="tile"><span>Spent</span><strong>${money(st.exp)}</strong></div><div class="tile"><span>Left over</span><strong class="${st.net < 0 ? 'bad-t' : ''}">${money(st.net)}</strong></div></div>`;
   const unc = S.tx.filter(t => t.cat === 'Uncategorised').length;
   const banner = unc ? `<div class="banner"><span>${plural(unc, 'transaction')} need${unc === 1 ? 's' : ''} a category</span><button class="btn small" data-action="review">Categorise</button></div>` : '';
-  const toolbar = `<div class="toolbar"><button class="btn" data-action="import-csv">Import bank CSV</button></div>`;
+  const toolbar = `<div class="toolbar"><button class="btn" data-action="import-csv">Import statement</button></div>`;
   const seg = `<div class="seg" role="group" aria-label="View"><button type="button" data-action="money-view" data-view="tx" aria-pressed="${ui.money === 'tx'}">Transactions</button><button type="button" data-action="money-view" data-view="cats" aria-pressed="${ui.money === 'cats'}">Spending by category</button></div>`;
   let content;
   if (ui.money === 'tx') {
     const list = S.tx.filter(t => t.date.startsWith(k)).sort((a, b) => b.date.localeCompare(a.date) || (b.created || 0) - (a.created || 0));
-    if (!list.length) content = `<section class="card empty"><p>No transactions in ${esc(monthLabel(k))}. Import a CSV from your bank or add one by hand.</p><button class="btn primary" data-action="add-tx">Add transaction</button></section>`;
+    if (!list.length) content = `<section class="card empty"><p>No transactions in ${esc(monthLabel(k))}. Import a bank statement (CSV, PDF or Word) or add one by hand.</p><button class="btn primary" data-action="add-tx">Add transaction</button></section>`;
     else {
       const groups = [];
       list.forEach(t => { const g = groups[groups.length - 1]; if (g && g.d === t.date) g.items.push(t); else groups.push({d: t.date, items: [t]}); });
@@ -712,6 +712,250 @@ async function openCsv(file) {
   }, {saveLabel: 'Import'});
   csv = {cols, data};
   updateCsvForm();
+}
+
+/* ---------- statement import (PDF and Word) ---------- */
+let stmt = null;
+const AMT_RE = /(^|\s)(\(?)([-+])?\$?\s?((?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2})(\)?)(?:\s?(CR|DR))?(-)?(?=\s|$)/gi;
+function loadScript(src) {
+  return new Promise((res, rej) => {
+    if (window.pdfjsLib) { res(); return; }
+    const el = document.createElement('script');
+    el.src = src; el.onload = () => res(); el.onerror = () => rej(new Error('load'));
+    document.head.appendChild(el);
+  });
+}
+async function pdfLines(file) {
+  await loadScript('lib/pdf.min.js');
+  const lib = window.pdfjsLib;
+  lib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
+  const pdf = await lib.getDocument({data: new Uint8Array(await file.arrayBuffer())}).promise;
+  const out = [];
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const page = await pdf.getPage(n), tc = await page.getTextContent();
+    const items = tc.items.filter(i => typeof i.str === 'string' && i.str !== '').map(i => ({s: i.str, x: i.transform[4], y: i.transform[5], w: i.width || 0}));
+    items.sort((a, b) => b.y - a.y || a.x - b.x);
+    const rows = [];
+    for (const it of items) {
+      const r = rows[rows.length - 1];
+      if (r && Math.abs(r.y - it.y) <= 3) r.items.push(it); else rows.push({y: it.y, items: [it]});
+    }
+    for (const r of rows) {
+      r.items.sort((a, b) => a.x - b.x);
+      let line = '', end = null;
+      for (const it of r.items) {
+        if (end != null) { const gap = it.x - end; line += gap > 14 ? '  ' : (gap > 1 ? ' ' : ''); }
+        line += it.s; end = it.x + it.w;
+      }
+      line = line.replace(/\s+$/, '');
+      if (line.trim()) out.push(line);
+    }
+  }
+  return out;
+}
+async function zipEntry(buf, wanted) {
+  const dv = new DataView(buf), bytes = new Uint8Array(buf);
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 70000); i--) { if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; } }
+  if (eocd < 0) throw new Error('zip');
+  const count = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  for (let n = 0; n < count; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true), csize = dv.getUint32(p + 20, true);
+    const nlen = dv.getUint16(p + 28, true), xlen = dv.getUint16(p + 30, true), clen = dv.getUint16(p + 32, true), lho = dv.getUint32(p + 42, true);
+    const name = dec.decode(bytes.subarray(p + 46, p + 46 + nlen));
+    if (name === wanted) {
+      const ln = dv.getUint16(lho + 26, true), lx = dv.getUint16(lho + 28, true);
+      const data = bytes.subarray(lho + 30 + ln + lx, lho + 30 + ln + lx + csize);
+      if (method === 0) return data.slice().buffer;
+      if (method === 8) {
+        if (typeof DecompressionStream === 'undefined') throw new Error('nodecomp');
+        return new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer();
+      }
+      throw new Error('method');
+    }
+    p += 46 + nlen + xlen + clen;
+  }
+  throw new Error('missing');
+}
+async function docxLines(file) {
+  const xml = dec.decode(await zipEntry(await file.arrayBuffer(), 'word/document.xml'));
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+  const body = doc.getElementsByTagNameNS(W, 'body')[0];
+  if (!body) throw new Error('nobody');
+  const walk = node => {
+    let t = '';
+    for (const c of node.childNodes) {
+      if (c.nodeType !== 1) continue;
+      if (c.localName === 't') t += c.textContent;
+      else if (c.localName === 'tab') t += '  ';
+      else if (c.localName === 'br' || c.localName === 'cr') t += ' ';
+      else t += walk(c);
+    }
+    return t;
+  };
+  const kids = (el, name) => [...el.childNodes].filter(c => c.nodeType === 1 && c.localName === name);
+  const out = [];
+  const block = el => {
+    if (el.localName === 'p') { const t = walk(el); if (t.trim()) out.push(t); }
+    else if (el.localName === 'tbl') {
+      for (const tr of kids(el, 'tr')) {
+        const cells = kids(tr, 'tc').map(tc => kids(tc, 'p').map(walk).join(' ').trim());
+        const line = cells.join('  ').trim();
+        if (line) out.push(line);
+      }
+    } else if (el.localName === 'sdt') { for (const c of el.getElementsByTagNameNS(W, 'sdtContent')) for (const k of c.childNodes) if (k.nodeType === 1) block(k); }
+  };
+  for (const el of body.childNodes) if (el.nodeType === 1) block(el);
+  return out;
+}
+function datePrefix(line, order) {
+  let m, d, mo, y = null, len;
+  if ((m = line.match(/^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?![\d])/))) { y = +m[1]; mo = +m[2]; d = +m[3]; len = m[0].length; }
+  else if ((m = line.match(/^\s*(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4}|\d{2})(?![\d.,\/])/))) {
+    let a = +m[1], b = +m[2]; y = +m[3]; if (y < 100) y += 2000;
+    if (a > 12) { d = a; mo = b; } else if (b > 12) { d = b; mo = a; } else if (order === 'mdy') { d = b; mo = a; } else { d = a; mo = b; }
+    len = m[0].length;
+  } else if ((m = line.match(/^\s*(\d{1,2})\s?([A-Za-z]{3})[A-Za-z]*\.?,?(?:\s+(\d{4}|\d{2})(?![\d.,]))?/)) && MONTHS.indexOf(m[2].toLowerCase()) >= 0) {
+    d = +m[1]; mo = MONTHS.indexOf(m[2].toLowerCase()) + 1; if (m[3]) { y = +m[3]; if (y < 100) y += 2000; } len = m[0].length;
+  } else if ((m = line.match(/^\s*([A-Za-z]{3})[A-Za-z]*\.?\s(\d{1,2})(?:,?\s(\d{4}))?(?![\d.,])/)) && MONTHS.indexOf(m[1].toLowerCase()) >= 0) {
+    mo = MONTHS.indexOf(m[1].toLowerCase()) + 1; d = +m[2]; if (m[3]) y = +m[3]; len = m[0].length;
+  } else if ((m = line.match(/^\s*(\d{1,2})[\/\-](\d{1,2})(?![\d\/\-.,])/))) {
+    let a = +m[1], b = +m[2];
+    if (a > 12) { d = a; mo = b; } else if (b > 12) { d = b; mo = a; } else if (order === 'mdy') { d = b; mo = a; } else { d = a; mo = b; }
+    len = m[0].length;
+  } else return null;
+  if (!mkDate(y || 2024, mo, d)) return null;
+  return {y, mo, d, len};
+}
+function parseStatement(lines, o) {
+  const rows = [];
+  for (const raw of lines) {
+    const line = raw.replace(/ /g, ' ');
+    const pd = datePrefix(line, o.order);
+    if (!pd) continue;
+    let rest = line.slice(pd.len).trim();
+    const pd2 = datePrefix(rest, o.order);
+    if (pd2) rest = rest.slice(pd2.len).trim();
+    const amts = [];
+    let firstAt = -1;
+    for (const m of rest.matchAll(AMT_RE)) {
+      const at = m.index + m[1].length;
+      if (firstAt < 0) firstAt = at;
+      const neg = !!m[2] || m[3] === '-' || m[7] === '-' || /^dr$/i.test(m[6] || '');
+      const pos = m[3] === '+' || /^cr$/i.test(m[6] || '');
+      amts.push({v: parseFloat(m[4].replace(/,/g, '')), neg, pos});
+    }
+    if (!amts.length) continue;
+    const note = rest.slice(0, firstAt).replace(/\s+/g, ' ').trim();
+    const anchor = /^(opening|closing|brought forward|carried forward|balance|total|statement)/i.test(note);
+    rows.push({pd, note, amts, anchor});
+  }
+  const counts = {};
+  rows.filter(r => !r.anchor).forEach(r => { counts[r.amts.length] = (counts[r.amts.length] || 0) + 1; });
+  const modeN = Number(Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || 1);
+  for (const r of rows) {
+    const last = r.amts[r.amts.length - 1];
+    const sg = a => a.neg ? -a.v : a.v;
+    if (r.anchor) { r.bal = sg(last); r.tx = null; }
+    else if (modeN >= 2 && r.amts.length >= 2) { r.tx = r.amts[0]; r.bal = sg(last); }
+    else { r.tx = r.amts[0]; r.bal = null; }
+  }
+  let chron = 0, rev = 0;
+  const near = (x, y) => Math.abs(x - y) < 0.005;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r.tx || r.bal == null) continue;
+    if (i > 0 && rows[i - 1].bal != null && near(Math.abs(r.bal - rows[i - 1].bal), r.tx.v)) chron++;
+    if (i < rows.length - 1 && rows[i + 1].bal != null && near(Math.abs(r.bal - rows[i + 1].bal), r.tx.v)) rev++;
+  }
+  let order = null;
+  if (chron || rev) order = rev > chron ? 'rev' : 'chron';
+  else {
+    let up = 0, down = 0;
+    for (let i = 1; i < rows.length; i++) { const dm = rows[i].pd.mo - rows[i - 1].pd.mo; if (dm > 0 && dm < 6) up++; else if (dm < 0 && dm > -6) down++; }
+    order = down > up ? 'rev' : 'chron';
+  }
+  const signedCol = rows.some(r => r.tx && r.tx.neg) && !rows.some(r => !r.anchor && r.bal != null);
+  let unsure = 0, y = o.year, prevM = null;
+  const out = [];
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.pd.y) y = r.pd.y;
+    else if (prevM != null) { if (order === 'chron' && r.pd.mo < prevM - 6) y++; else if (order === 'rev' && r.pd.mo > prevM + 6) y--; }
+    prevM = r.pd.mo;
+    if (r.anchor || !r.tx) continue;
+    const date = mkDate(y, r.pd.mo, r.pd.d);
+    if (!date) continue;
+    let type = null;
+    if (r.tx.neg) type = 'expense';
+    else if (r.tx.pos) type = 'income';
+    else if (r.bal != null) {
+      const nb = order === 'chron' ? rows[i - 1] : rows[i + 1];
+      if (nb && nb.bal != null) {
+        const delta = r.bal - nb.bal;
+        if (near(Math.abs(delta), r.tx.v)) type = (order === 'chron' ? delta > 0 : delta > 0) ? 'income' : 'expense';
+      }
+    }
+    if (!type && signedCol) type = 'income';
+    if (!type) { type = o.def; unsure++; }
+    if (o.flip) type = type === 'income' ? 'expense' : 'income';
+    out.push({date, note: r.note, cents: Math.round(r.tx.v * 100), type, unsure: false});
+  }
+  return {rows: out, unsure};
+}
+function stmtOpts() {
+  const f = $('#sheetForm'), g = n => f.elements[n] ? f.elements[n].value : '';
+  return {order: g('order'), year: parseInt(g('year')) || new Date().getFullYear(), def: g('def') === 'income' ? 'income' : 'expense', flip: !!(f.elements.flip && f.elements.flip.checked)};
+}
+function updateStmt() {
+  if (!stmt) return;
+  const res = parseStatement(stmt.lines, stmtOpts());
+  const inc = res.rows.filter(r => r.type === 'income').reduce((a, r) => a + r.cents, 0);
+  const exp = res.rows.filter(r => r.type === 'expense').reduce((a, r) => a + r.cents, 0);
+  $('#stmtPreview').innerHTML = `<p class="meta" style="margin-bottom:4px">${plural(res.rows.length, 'transaction')} found · ${money(inc)} in · ${money(exp)} out${res.unsure ? ` · ${res.unsure} could not be matched as in or out` : ''}</p>` +
+    res.rows.slice(0, 4).map(r => `<div class="pv"><span>${esc(shortDate(r.date))}</span><span class="pv-d">${esc(r.note || '(no description)')}</span><span class="amt ${r.type === 'income' ? 'in' : ''}">${sign(r)}${money(r.cents)}</span></div>`).join('');
+}
+async function openStatement(file, kind) {
+  toast('Reading the file on your phone…');
+  let lines;
+  try { lines = kind === 'pdf' ? await pdfLines(file) : await docxLines(file); }
+  catch (e) {
+    toast(e && e.name === 'PasswordException' ? 'That PDF has a password. Save a copy without one and try again.' : 'Could not read that file. Try a PDF or .docx exported from your bank.');
+    return;
+  }
+  const text = lines.join('\n');
+  if (!text.trim()) { toast('No text found. A scanned or photographed statement cannot be read. Try one downloaded from your bank.'); return; }
+  const ym = text.match(/\b(20\d{2})\b/);
+  const year = ym ? +ym[1] : new Date().getFullYear();
+  if (!parseStatement(lines, {order: 'dmy', year, def: 'expense', flip: false}).rows.length) { toast('Could not find any transactions in that file. If your bank offers a CSV, use that instead.'); return; }
+  const body = `<p class="meta" style="margin-bottom:12px">Read from ${esc(file.name)} on your phone. Check the preview, then import. Transactions you already have are skipped.</p>
+    <div id="stmtPreview" style="margin-bottom:14px"></div>
+    <label class="field"><span>Date order</span><select name="order"><option value="dmy">Day / Month / Year</option><option value="mdy">Month / Day / Year</option></select></label>
+    <label class="field"><span>Year (for dates that do not show one)</span><input name="year" type="number" inputmode="numeric" min="2000" max="2100" step="1" value="${year}"></label>
+    <label class="field"><span>If a line does not say in or out, treat it as</span><select name="def"><option value="expense">Spending</option><option value="income">Income</option></select></label>
+    <label class="check-field"><input type="checkbox" name="flip"> Swap spending and income (if the preview looks backwards)</label>`;
+  openSheet('Import statement', body, () => {
+    const res = parseStatement(stmt.lines, stmtOpts());
+    if (!res.rows.length) { toast('No readable transactions with these settings.'); return false; }
+    const r = importRows(res.rows.map(x => ({date: x.date, note: x.note, cents: x.cents, type: x.type})));
+    ui.tab = 'money'; ui.money = 'tx';
+    if (r.latest) ui.month = r.latest.slice(0, 7);
+    render();
+    toast(`Imported ${r.added}${r.skipped ? `, skipped ${r.skipped} already here` : ''}.`);
+    if (S.tx.some(t => t.cat === 'Uncategorised')) { startReview(); return 'keep'; }
+  }, {saveLabel: 'Import'});
+  stmt = {lines};
+  updateStmt();
+}
+function openFile(file) {
+  const n = (file.name || '').toLowerCase();
+  if (n.endsWith('.pdf') || file.type === 'application/pdf') openStatement(file, 'pdf');
+  else if (n.endsWith('.docx')) openStatement(file, 'docx');
+  else if (n.endsWith('.doc')) toast('Old .doc files cannot be read. In Word, save it as .docx or PDF and try again.');
+  else openCsv(file);
 }
 
 /* ---------- categorise queue ---------- */
@@ -995,7 +1239,7 @@ function rToday() {
   const mon = S.tx.some(x => x.date.startsWith(k))
     ? `<section class="card"><div class="card-head"><h2>${esc(monthLabel(k))}</h2><button class="linkish small" data-action="tab" data-tab="money">See all</button></div>
        <div class="tiles" style="margin:0"><div class="tile"><span>Income</span><strong class="good-t">${money(st.inc)}</strong></div><div class="tile"><span>Spent</span><strong>${money(st.exp)}</strong></div><div class="tile"><span>Left over</span><strong class="${st.net < 0 ? 'bad-t' : ''}">${money(st.net)}</strong></div></div></section>`
-    : `<section class="card empty"><h2>Money this month</h2><p>Import a CSV from your bank to see income and spending here.</p><button class="btn primary" data-action="import-csv">Import bank CSV</button></section>`;
+    : `<section class="card empty"><h2>Money this month</h2><p>Import a bank statement (CSV, PDF or Word) to see income and spending here.</p><button class="btn primary" data-action="import-csv">Import statement</button></section>`;
   return goals + habits + readingCard() + sav + mon;
 }
 function rHabits() {
@@ -1010,7 +1254,7 @@ function rHabits() {
 /* ---------- shell: sheet, toast, render ---------- */
 let sheetSubmit = null, sheetDelete = null, toastTimer = null;
 function openSheet(title, body, onSubmit, o = {}) {
-  csv = null;
+  csv = null; stmt = null;
   $('#sheetTitle').textContent = title;
   $('#sheetBody').innerHTML = body;
   $('#sheetActions').innerHTML = (o.onDelete ? '<button type="button" class="btn danger" data-action="sheet-delete">Delete</button>' : '') + (o.extra || '') + (onSubmit ? `<button class="btn primary" type="submit">${esc(o.saveLabel || 'Save')}</button>` : '');
@@ -1028,7 +1272,7 @@ function closeSheet() {
   const sh = $('#sheet'), bd = $('#backdrop');
   sh.classList.remove('open'); bd.classList.remove('open');
   document.body.classList.remove('lock');
-  sheetSubmit = null; sheetDelete = null; csv = null;
+  sheetSubmit = null; sheetDelete = null; csv = null; stmt = null;
   setTimeout(() => { if (!sh.classList.contains('open')) { sh.hidden = true; bd.hidden = true; } }, 240);
 }
 function toast(msg) {
@@ -1287,9 +1531,9 @@ document.addEventListener('click', e => {
   }
 });
 document.addEventListener('change', e => {
-  if (e.target.id === 'csvFile') { const f = e.target.files && e.target.files[0]; if (f) openCsv(f); return; }
+  if (e.target.id === 'csvFile') { const f = e.target.files && e.target.files[0]; if (f) openFile(f); return; }
   if (e.target.id === 'jsonFile') { const f = e.target.files && e.target.files[0]; if (f) readBackup(f); return; }
-  if (csv && e.target.closest && e.target.closest('#sheetForm')) updateCsvForm();
+  if (e.target.closest && e.target.closest('#sheetForm')) { if (csv) updateCsvForm(); else if (stmt) updateStmt(); }
 });
 $('#sheetForm').addEventListener('submit', e => {
   e.preventDefault();
@@ -1323,6 +1567,8 @@ $('#fab').innerHTML = ico(P.plus);
 boot();
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
 if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  const hadSw = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSw) toast('Life was updated. Close it and open it again to use the new version.'); });
   window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
 }
 })();
